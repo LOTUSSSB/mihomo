@@ -79,6 +79,9 @@ type Client struct {
 	pendingRetiringExpiry time.Time
 	pendingOutboundStart  time.Time
 	push                  *PushReply
+	webAuthMu             sync.Mutex
+	lastWebAuthURL        string
+	lastWebAuthAt         time.Time
 	authUser              string
 	authPass              string
 	// leftoverTLS is unread TLS control bytes after a key-method-2 record.
@@ -427,6 +430,7 @@ func (c *Client) consumeRekeyPushFrom(conn pushReadConn, readFinal tokenPushRead
 	if reply != nil {
 		c.pushPending = mergePushReply(c.pushPending, reply)
 		c.applyAuthPendingTimeout(reply)
+		c.notifyWebAuth(reply)
 		if reply.PushContinuation == 2 {
 			c.pushContinuationPending = true
 		}
@@ -457,6 +461,7 @@ func (c *Client) consumeRekeyPushFrom(conn pushReadConn, readFinal tokenPushRead
 		if more != nil {
 			c.pushPending = mergePushReply(c.pushPending, more)
 			c.applyAuthPendingTimeout(more)
+			c.notifyWebAuth(more)
 			complete = more.HasPushReply && more.PushContinuation != 2
 			if more.HasPushReply {
 				// Persist continuation state regardless of whether it was already
@@ -554,6 +559,10 @@ func (c *Client) authPendingDeadline() time.Time {
 // this is the correct deadline for promoting without peer evidence.
 const authDeferredExpire = 60 * time.Second
 const authPendingMaxTimeout = 30 * time.Minute
+
+// webAuthNotifyInterval suppresses duplicate WebAuth notifications from
+// server retransmissions of the same URL.
+const webAuthNotifyInterval = 30 * time.Second
 
 func (c *Client) transitionWindow() time.Duration {
 	window := transitionWindow
@@ -673,6 +682,25 @@ func (c *Client) captureAuthToken(push *PushReply) {
 		c.authUser = user
 	}
 	c.authPass = pass
+}
+
+func (c *Client) notifyWebAuth(reply *PushReply) {
+	if reply == nil || reply.WebAuth == nil || c.config == nil || c.config.OnWebAuth == nil {
+		return
+	}
+	req := *reply.WebAuth
+	req.Flags = append([]string(nil), reply.WebAuth.Flags...)
+
+	c.webAuthMu.Lock()
+	if req.URL == c.lastWebAuthURL && time.Since(c.lastWebAuthAt) < webAuthNotifyInterval {
+		c.webAuthMu.Unlock()
+		return
+	}
+	c.lastWebAuthURL = req.URL
+	c.lastWebAuthAt = time.Now()
+	c.webAuthMu.Unlock()
+
+	c.config.OnWebAuth(req)
 }
 
 func (c *Client) WriteIPPacket(ctx context.Context, packet []byte) error {
@@ -1259,6 +1287,7 @@ func (c *Client) readPushReplyFrom(ctx context.Context, conn pushReadConn) (*Pus
 				c.pushPending = nil
 			}
 			c.applyAuthPendingTimeout(reply)
+			c.notifyWebAuth(reply)
 			return reply, nil
 		}
 		if reply != nil {
@@ -1269,6 +1298,7 @@ func (c *Client) readPushReplyFrom(ctx context.Context, conn pushReadConn) (*Pus
 			buf = append([]byte(nil), rest...)
 			c.pushPending = mergePushReply(c.pushPending, reply)
 			c.applyAuthPendingTimeout(reply)
+			c.notifyWebAuth(reply)
 			if reply.PushContinuation == 2 && continuationDeadline.IsZero() {
 				continuationDeadline = c.rekeyWaitDeadline(time.Now())
 			}
@@ -1527,6 +1557,10 @@ func takePushReply(buf []byte) (*PushReply, []byte, bool) {
 			authFailed = m
 			continue
 		}
+		if req, ok := parseWebAuthControlMessage(string(m)); ok {
+			reply = mergePushReply(reply, &PushReply{PeerID: PeerIDUnset, WebAuth: &req})
+			continue
+		}
 		if bytes.HasPrefix(m, []byte("AUTH_PENDING")) {
 			// OpenVPN send_auth_pending_messages / receive_auth_pending:
 			// AUTH_PENDING,timeout N extends the deferred-auth window. Parse
@@ -1550,8 +1584,8 @@ func takePushReply(buf []byte) (*PushReply, []byte, bool) {
 				continue
 			}
 		}
-		// Other complete control messages (INFO_PRE, INFO, RESTART, HALT,
-		// EXIT, CR_RESPONSE, ...) are deliberately consumed.
+		// Other complete control messages (unrelated INFO_PRE/INFO, RESTART,
+		// HALT, EXIT, CR_RESPONSE, ...) are deliberately consumed.
 	}
 	if authFailed != nil {
 		// Surface the failure to callers (readTokenPushReply /
@@ -1657,6 +1691,9 @@ func mergePushReply(prev, next *PushReply) *PushReply {
 	}
 	if next.AuthTokenUser == "" {
 		next.AuthTokenUser = prev.AuthTokenUser
+	}
+	if next.WebAuth == nil {
+		next.WebAuth = prev.WebAuth
 	}
 	// A deferred-auth timeout must survive merging into a later non-pending
 	// PUSH_REPLY. Carry its observation-anchored deadline with the duration;

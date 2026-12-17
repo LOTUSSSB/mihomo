@@ -56,6 +56,11 @@ type ClientConfig struct {
 
 	PeerInfo map[string]string
 
+	// OnWebAuth is called when the server requests web-based authentication.
+	// The client keeps waiting for PUSH_REPLY while the user completes the
+	// login in the URL.
+	OnWebAuth func(WebAuthRequest)
+
 	PingInterval        time.Duration
 	PingRestart         time.Duration
 	TransitionWindow    time.Duration

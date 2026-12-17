@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
+	"runtime"
 	"sync"
 	"time"
 
@@ -26,10 +28,11 @@ type OpenVPN struct {
 	option *OpenVPNOption
 	config *ovpn.ClientConfig
 
-	tunDevice ipStack
-	client    *ovpn.Client
-	resolver  resolver.Resolver
-	dns       []dns.NameServer
+	tunDevice   ipStack
+	client      *ovpn.Client
+	resolver    resolver.Resolver
+	dns         []dns.NameServer
+	webAuthOpen func(string) error
 
 	runCtx    context.Context
 	runCancel context.CancelFunc
@@ -59,6 +62,7 @@ type OpenVPNOption struct {
 	Username           string            `proxy:"username,omitempty"`
 	Password           string            `proxy:"password,omitempty"`
 	PeerInfo           map[string]string `proxy:"peer-info,omitempty"`
+	WebAuth            bool              `proxy:"web-auth,omitempty"`
 	Ping               int               `proxy:"ping,omitempty"`
 	PingRestart        int               `proxy:"ping-restart,omitempty"`
 	TranWindow         *int              `proxy:"tran-window,omitempty"`
@@ -85,9 +89,66 @@ func openVPNTransitionWindow(value *int) (time.Duration, bool, error) {
 	return time.Duration(*value) * time.Second, true, nil
 }
 
+// openVPNWebAuthHandshakeTimeout is used when web-auth is enabled without an
+// explicit handshake-timeout, so the background handshake can survive client
+// dial timeouts while waiting for the browser login (AUTH_PENDING).
+const openVPNWebAuthHandshakeTimeout = 300
+
+func openVPNPeerInfo(option OpenVPNOption) map[string]string {
+	if len(option.PeerInfo) == 0 && !option.WebAuth {
+		return nil
+	}
+	peerInfo := make(map[string]string, len(option.PeerInfo)+1)
+	for key, value := range option.PeerInfo {
+		peerInfo[key] = value
+	}
+	if option.WebAuth {
+		if _, exists := peerInfo["IV_SSO"]; !exists {
+			peerInfo["IV_SSO"] = "webauth"
+		}
+	}
+	return peerInfo
+}
+
+func (o *OpenVPN) handleWebAuth(req ovpn.WebAuthRequest) {
+	log.Infoln("[OpenVPN](%s) WebAuth URL: %s", o.name, req.URL)
+	if !o.option.WebAuth {
+		return
+	}
+	openURL := o.webAuthOpen
+	if openURL == nil {
+		openURL = openWebAuthURL
+	}
+	if err := openURL(req.URL); err != nil {
+		log.Warnln("[OpenVPN](%s) failed to open WebAuth URL: %v", o.name, err)
+	}
+}
+
+func openWebAuthURL(rawURL string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", rawURL)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
+	default:
+		cmd = exec.Command("xdg-open", rawURL)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
+}
+
 func NewOpenVPN(option OpenVPNOption) (*OpenVPN, error) {
 	if option.HandshakeTimeout < 0 {
 		return nil, errors.New("openvpn handshake timeout must be non-negative")
+	}
+	if option.WebAuth && option.HandshakeTimeout == 0 {
+		option.HandshakeTimeout = openVPNWebAuthHandshakeTimeout
 	}
 	transitionWindow, transitionWindowSet, err := openVPNTransitionWindow(option.TranWindow)
 	if err != nil {
@@ -116,7 +177,7 @@ func NewOpenVPN(option OpenVPNOption) (*OpenVPN, error) {
 		TLSCryptV2:          []byte(option.TLSCryptV2),
 		Username:            option.Username,
 		Password:            option.Password,
-		PeerInfo:            option.PeerInfo,
+		PeerInfo:            openVPNPeerInfo(option),
 		PingInterval:        time.Duration(option.Ping) * time.Second,
 		PingRestart:         time.Duration(option.PingRestart) * time.Second,
 		TransitionWindow:    transitionWindow,
@@ -143,6 +204,8 @@ func NewOpenVPN(option OpenVPNOption) (*OpenVPN, error) {
 		config:  cfg,
 		runLock: semaphore.NewWeighted(1),
 	}
+	cfg.OnWebAuth = outbound.handleWebAuth
+	outbound.webAuthOpen = openWebAuthURL
 	if option.RemoteDnsResolve && len(option.Dns) > 0 {
 		nss, err := dns.ParseNameServer(option.Dns)
 		if err != nil {

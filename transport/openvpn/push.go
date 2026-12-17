@@ -34,6 +34,10 @@ type PushReply struct {
 	AuthTokenUser string
 	AuthTokenPass string
 
+	// WebAuth is set when the server requests web-based authentication
+	// through INFO_PRE,WEB_AUTH or the legacy INFO_PRE,OPEN_URL message.
+	WebAuth *WebAuthRequest
+
 	// PushContinuation mirrors OpenVPN's "push-continuation N": 2 marks an
 	// intermediate multi-segment PUSH_REPLY, 1 marks the final segment, 0
 	// means a single segment.
